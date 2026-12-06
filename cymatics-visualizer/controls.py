@@ -25,6 +25,7 @@ class ControlState:
     knob_2: frequency-to-pattern scaling ("Hz Scale")
     knob_3: blend between Chladni nodes and harmonic overtones
     knob_4: audio response smoothing ("Smooth")
+    knob_5: plate brightness dimmer ("Dim")
     active_mode: visual mode index, currently 0 through 4
     """
 
@@ -32,6 +33,7 @@ class ControlState:
     knob_2: float = 0.50
     knob_3: float = 0.50
     knob_4: float = 0.30
+    knob_5: float = 1.00
     active_mode: int = 1
 
     def __post_init__(self) -> None:
@@ -39,21 +41,22 @@ class ControlState:
         self.knob_2 = clamp01(self.knob_2)
         self.knob_3 = clamp01(self.knob_3)
         self.knob_4 = clamp01(self.knob_4)
+        self.knob_5 = clamp01(self.knob_5)
         self.active_mode = int(self.active_mode) % MODE_COUNT
 
     def set_knob(self, index: int, value: float) -> None:
-        """Set knob number 1..4 from any input source."""
-        if index not in (1, 2, 3, 4):
-            raise ValueError(f"Unknown knob index {index}; expected 1, 2, 3, or 4")
+        """Set knob number 1..5 from any input source."""
+        if index not in (1, 2, 3, 4, 5):
+            raise ValueError(f"Unknown knob index {index}; expected 1..5")
         setattr(self, f"knob_{index}", clamp01(value))
 
     def adjust_knob(self, index: int, delta: float) -> None:
-        """Adjust knob number 1..4 by a signed normalized amount."""
+        """Adjust knob number 1..5 by a signed normalized amount."""
         self.set_knob(index, getattr(self, f"knob_{index}") + float(delta))
 
     def get_knob(self, index: int) -> float:
-        if index not in (1, 2, 3, 4):
-            raise ValueError(f"Unknown knob index {index}; expected 1, 2, 3, or 4")
+        if index not in (1, 2, 3, 4, 5):
+            raise ValueError(f"Unknown knob index {index}; expected 1..5")
         return float(getattr(self, f"knob_{index}"))
 
     def set_mode(self, mode: int) -> None:

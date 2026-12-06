@@ -23,6 +23,9 @@ VIEW_SIZE = 600          # square render region; also the minimum
 RAIL_W = 190             # fixed-width control rail on the right
 FPS = 60
 SS = 2                   # supersample factor for rail drawing
+STATE_W, STATE_H = 256, 128   # particle state texture -> 32768 grains
+DEN_SIZE = 256           # grain-density splat texture
+PARTICLE_COUNT = STATE_W * STATE_H
 ROOT = Path(__file__).resolve().parent
 
 VERTEX_SHADER = """
@@ -42,6 +45,175 @@ in vec2 v_uv;
 out vec4 f_color;
 void main() {
     f_color = texture(u_tex, v_uv);
+}
+"""
+
+# ---------------------------------------------------------------------------
+# GPU particle physics: ping-pong float textures hold (x, y, vx, vy) per grain.
+# ---------------------------------------------------------------------------
+
+SIM_FRAGMENT_SHADER = """
+#version 330 core
+uniform sampler2D u_state;      // (x, y, vx, vy), pos in [0,1] plate space
+uniform sampler2D u_density;    // screen-space grain density splat
+uniform vec3 u_bands;
+uniform vec3 u_peaks;
+uniform float u_time;
+uniform float u_hz_scale;
+uniform float u_blend;
+uniform float u_grain;
+uniform float u_dt;
+
+in vec2 v_uv;
+out vec4 f_out;
+
+const float PI = 3.141592653589793;
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float chladni(vec2 q, float n, float m) {
+    return cos(PI * n * q.x) * cos(PI * m * q.y)
+         + cos(PI * m * q.x) * cos(PI * n * q.y);
+}
+
+float harmonic_field(vec2 q, vec3 peaks, float scale) {
+    float field = 0.0;
+    float norm = 0.0;
+    for (int harmonic = 1; harmonic <= 5; harmonic++) {
+        float h = float(harmonic);
+        float drive = max(peaks.x, 40.0) * h * scale * 0.002;
+        float cross_terms = sin(PI * drive * q.x + u_time * (0.35 + 0.08 * h))
+                          * sin(PI * (drive + 0.31 * h) * q.y - u_time * 0.23);
+        field += cross_terms / h;
+        norm += 1.0 / h;
+    }
+    return field / max(norm, 0.0001);
+}
+
+float field_at(vec2 q, float n, float m, vec3 peaks, float scale, float blend) {
+    return mix(chladni(q, n, m), harmonic_field(q, peaks, scale),
+               clamp(blend, 0.0, 1.0));
+}
+
+void main() {
+    vec4 s = texelFetch(u_state, ivec2(gl_FragCoord.xy), 0);
+    vec2 pos = s.xy;
+    vec2 vel = s.zw;
+    vec2 p = pos * 2.0 - 1.0;
+    float dt60 = u_dt * 60.0;
+
+    float bass = clamp(u_bands.x, 0.0, 1.0);
+    float mid = clamp(u_bands.y, 0.0, 1.0);
+    float high = clamp(u_bands.z, 0.0, 1.0);
+    float energy = clamp(0.48 * bass + 0.34 * mid + 0.24 * high, 0.0, 1.0);
+
+    float scale = mix(0.35, 3.0, u_hz_scale);
+    float peak_a = max(u_peaks.x, 55.0);
+    float peak_b = max(u_peaks.y, u_peaks.x * 1.618 + 17.0);
+    float n = 2.0 + mod(peak_a * scale * 0.018, 7.0);
+    float m = 2.0 + mod(peak_b * scale * 0.014, 8.0);
+
+    float Z = field_at(p, n, m, u_peaks, scale, u_blend);
+    float absZ = abs(Z);
+
+    // Gradient of |Z| for node-seeking and the Newton step below.
+    float e = 0.008;
+    float gx = (abs(field_at(p + vec2(e, 0.0), n, m, u_peaks, scale, u_blend))
+              - abs(field_at(p - vec2(e, 0.0), n, m, u_peaks, scale, u_blend))) / (2.0 * e);
+    float gy = (abs(field_at(p + vec2(0.0, e), n, m, u_peaks, scale, u_blend))
+              - abs(field_at(p - vec2(0.0, e), n, m, u_peaks, scale, u_blend))) / (2.0 * e);
+    vec2 grad_z = vec2(gx, gy);
+    float gm = length(grad_z);
+
+    // Snap toward the nearest nodal line: |Z| / |gradZ| estimates the distance
+    // to the closest zero, so grains walk in and stop dead on the lines.
+    if (gm > 1e-4) {
+        float dist = absZ / gm;
+        pos -= (grad_z / gm) * min(dist * 4.0, 0.6) * u_dt;
+    }
+
+    // Centripetal bias: a real plate loses energy at its clamped rim, so sand
+    // creeps inward along the nodal lines and the figure packs tighter near
+    // the center. The snap above eats the off-line component, leaving an
+    // inward slide along the lines.
+    vec2 to_center = vec2(0.5) - pos;
+    pos += to_center * (0.06 + 0.22 * energy) * u_dt;
+
+    // Bounce channel: per-grain kicks fed by |Z| and energy, damped hard, so
+    // sand rattles on the plate and shimmers inside the nodal lines.
+    vec2 seed = gl_FragCoord.xy;
+    vec2 jitter = vec2(hash12(seed * 0.713 + u_time * 2.1),
+                       hash12(seed * 1.371 - u_time * 1.7)) - 0.5;
+    vel += jitter * absZ * (0.15 + 1.3 * energy) * (0.25 + u_grain) * dt60;
+
+    // Grain-to-grain bumping: mild repulsion along -grad(density), sampled in
+    // UV space so fractional positions do not bias the gradient down-left.
+    vec2 duv = 1.0 / vec2(textureSize(u_density, 0));
+    vec2 pc = clamp(pos, 0.0, 1.0);
+    float dR = texture(u_density, clamp(pc + vec2(duv.x, 0.0), 0.0, 1.0)).x;
+    float dL = texture(u_density, clamp(pc - vec2(duv.x, 0.0), 0.0, 1.0)).x;
+    float dU = texture(u_density, clamp(pc + vec2(0.0, duv.y), 0.0, 1.0)).x;
+    float dD = texture(u_density, clamp(pc - vec2(0.0, duv.y), 0.0, 1.0)).x;
+    vec2 grad_d = vec2(dR - dL, dU - dD);
+    vel -= grad_d * (0.15 + 0.6 * u_grain) * dt60;
+
+    vel *= pow(0.55, dt60);
+    pos += vel * u_dt;
+
+    // NaN guard: a corrupted grain respawns at a random plate position.
+    if (isnan(pos.x) || isnan(pos.y)) {
+        pos = vec2(hash12(seed * 3.1 + u_time), hash12(seed * 5.7 - u_time));
+        vel = vec2(0.0);
+    }
+
+    // Elastic-ish boundary bounce at the square plate edges.
+    float restitution = 0.45;
+    if (pos.x < 0.0) { pos.x = -pos.x;            vel.x =  abs(vel.x) * restitution; }
+    if (pos.x > 1.0) { pos.x = 2.0 - pos.x;       vel.x = -abs(vel.x) * restitution; }
+    if (pos.y < 0.0) { pos.y = -pos.y;            vel.y =  abs(vel.y) * restitution; }
+    if (pos.y > 1.0) { pos.y = 2.0 - pos.y;       vel.y = -abs(vel.y) * restitution; }
+
+    f_out = vec4(clamp(pos, 0.0, 1.0), vel);
+}
+"""
+
+PARTICLE_VERTEX_SHADER = """
+#version 330 core
+uniform sampler2D u_state;
+uniform ivec2 u_state_size;
+uniform float u_point_size;
+out float v_speed;
+void main() {
+    int id = gl_VertexID;
+    vec4 s = texelFetch(u_state, ivec2(id % u_state_size.x, id / u_state_size.x), 0);
+    gl_Position = vec4(s.xy * 2.0 - 1.0, 0.0, 1.0);
+    gl_PointSize = u_point_size;
+    v_speed = clamp(length(s.zw) * 30.0, 0.0, 1.0);
+}
+"""
+
+PARTICLE_FRAGMENT_SHADER = """
+#version 330 core
+in float v_speed;
+out vec4 f_color;
+void main() {
+    float d = length(gl_PointCoord - vec2(0.5));
+    float a = smoothstep(0.5, 0.12, d);
+    vec3 col = mix(vec3(1.0, 0.60, 0.24), vec3(1.0, 0.95, 0.85), v_speed);
+    f_color = vec4(col, a * 0.9);
+}
+"""
+
+DENSITY_FRAGMENT_SHADER = """
+#version 330 core
+out vec4 f_color;
+void main() {
+    float d = length(gl_PointCoord - vec2(0.5));
+    f_color = vec4(smoothstep(0.5, 0.0, d) * 0.25, 0.0, 0.0, 1.0);
 }
 """
 
@@ -101,7 +273,7 @@ class KnobPanel:
     only the pointer notch and text change per frame.
     """
 
-    LABELS = {1: "Grains", 2: "Hz Scale", 3: "Chladni/Harm", 4: "Smooth"}
+    LABELS = {1: "Grains", 2: "Hz Scale", 3: "Chladni/Harm", 4: "Smooth", 5: "Dim"}
     DOUBLE_CLICK_MS = 350
 
     def __init__(self, controls: ControlState) -> None:
@@ -144,10 +316,10 @@ class KnobPanel:
 
         top = 96 * SS
         bottom = sh - 12 * SS
-        self.block = (bottom - top) / 4.0
+        self.block = (bottom - top) / 5.0
         self.knob_r = int(min(sw * 0.30, self.block * 0.28))
         self.knob_cx = sw // 2
-        self.knob_cys = [int(top + self.block * (i + 0.5)) for i in range(4)]
+        self.knob_cys = [int(top + self.block * (i + 0.5)) for i in range(5)]
         self.tick_outer = self.knob_r + int(14 * SS)
         self._rail_bg = self._build_rail_bg(sw, sh)
         self._knob_base = self._build_knob_base()
@@ -357,7 +529,7 @@ class KnobPanel:
         )
         s.blit(digit, digit.get_rect(center=self.digit_face.center))
 
-        for index in (1, 2, 3, 4):
+        for index in (1, 2, 3, 4, 5):
             self._draw_knob(index)
 
         return pygame.image.tostring(self.surface, "RGBA", True)
@@ -404,6 +576,45 @@ def main() -> int:
     cymatics_vao = make_fullscreen_triangle(ctx, cymatics_program)
     overlay_vao = make_fullscreen_triangle(ctx, overlay_program)
 
+    # Particle system: ping-pong state FBOs, a density splat FBO, and
+    # attribute-less draw VAOs addressed by gl_VertexID.
+    sim_program = ctx.program(
+        vertex_shader=VERTEX_SHADER, fragment_shader=SIM_FRAGMENT_SHADER
+    )
+    particle_draw = ctx.program(
+        vertex_shader=PARTICLE_VERTEX_SHADER,
+        fragment_shader=PARTICLE_FRAGMENT_SHADER,
+    )
+    density_draw = ctx.program(
+        vertex_shader=PARTICLE_VERTEX_SHADER,
+        fragment_shader=DENSITY_FRAGMENT_SHADER,
+    )
+    sim_vao = make_fullscreen_triangle(ctx, sim_program)
+    particle_vao = ctx.vertex_array(particle_draw, [])
+    density_vao = ctx.vertex_array(density_draw, [])
+
+    state_tex = [
+        ctx.texture((STATE_W, STATE_H), 4, dtype="f4") for _ in range(2)
+    ]
+    state_fbo = [ctx.framebuffer(color_attachments=[t]) for t in state_tex]
+    rng = np.random.default_rng(7)
+    init = np.zeros((STATE_H, STATE_W, 4), dtype=np.float32)
+    init[..., 0] = rng.random((STATE_H, STATE_W), dtype=np.float32)
+    init[..., 1] = rng.random((STATE_H, STATE_W), dtype=np.float32)
+    state_tex[0].write(init.tobytes())
+    state_tex[1].write(init.tobytes())
+    density_tex = ctx.texture((DEN_SIZE, DEN_SIZE), 4, dtype="f4")
+    density_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    density_fbo = ctx.framebuffer(color_attachments=[density_tex])
+    ctx.enable(moderngl.PROGRAM_POINT_SIZE)
+
+    set_uniform(sim_program, "u_state", 0)
+    set_uniform(sim_program, "u_density", 1)
+    set_uniform(particle_draw, "u_state", 0)
+    set_uniform(particle_draw, "u_state_size", (STATE_W, STATE_H))
+    set_uniform(density_draw, "u_state", 0)
+    set_uniform(density_draw, "u_state_size", (STATE_W, STATE_H))
+
     overlay_tex = ctx.texture((VIEW_SIZE, VIEW_SIZE), 4)
     overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
     overlay_tex_size = VIEW_SIZE
@@ -417,6 +628,7 @@ def main() -> int:
     knobs = KnobPanel(controls)
     audio = AudioEngine()
     audio.start()
+    ping = 0
 
     clock = pygame.time.Clock()
     running = True
@@ -484,7 +696,36 @@ def main() -> int:
             audio.smoothing = controls.knob_4
             features = audio.update()
             elapsed = pygame.time.get_ticks() / 1000.0
+            dt = min(clock.get_time() / 1000.0, 0.05)
 
+            # Particle physics 1/2: splat grains into the density texture.
+            density_fbo.use()
+            ctx.viewport = (0, 0, DEN_SIZE, DEN_SIZE)
+            ctx.clear(0.0, 0.0, 0.0, 0.0)
+            state_tex[ping].use(location=0)
+            set_uniform(density_draw, "u_point_size", 6.0)
+            ctx.enable(moderngl.BLEND)
+            ctx.blend_func = (moderngl.ONE, moderngl.ONE)
+            density_vao.render(moderngl.POINTS, vertices=PARTICLE_COUNT)
+            ctx.disable(moderngl.BLEND)
+            ctx.blend_func = moderngl.DEFAULT_BLENDING
+
+            # Particle physics 2/2: simulate into the other state texture.
+            state_fbo[ping ^ 1].use()
+            ctx.viewport = (0, 0, STATE_W, STATE_H)
+            state_tex[ping].use(location=0)
+            density_tex.use(location=1)
+            set_uniform(sim_program, "u_dt", dt)
+            set_uniform(sim_program, "u_time", elapsed)
+            set_uniform(sim_program, "u_bands", (features.sub, features.mid, features.high))
+            set_uniform(sim_program, "u_peaks", tuple(float(p) for p in features.peaks_hz))
+            set_uniform(sim_program, "u_hz_scale", controls.knob_2)
+            set_uniform(sim_program, "u_blend", controls.knob_3)
+            set_uniform(sim_program, "u_grain", controls.knob_1)
+            sim_vao.render(moderngl.TRIANGLES)
+            ping ^= 1
+
+            ctx.screen.use()
             ctx.clear(0.005, 0.008, 0.018, 1.0)
 
             ctx.viewport = (ox, oy, side, side)
@@ -496,8 +737,17 @@ def main() -> int:
             set_uniform(cymatics_program, "u_grain", controls.knob_1)
             set_uniform(cymatics_program, "u_hz_scale", controls.knob_2)
             set_uniform(cymatics_program, "u_blend", controls.knob_3)
+            set_uniform(cymatics_program, "u_dim", controls.knob_5)
             set_uniform(cymatics_program, "u_mode", controls.active_mode)
+            set_uniform(cymatics_program, "u_particles", 1.0)
             cymatics_vao.render(moderngl.TRIANGLES)
+
+            # Real grains over the field, under the status overlay.
+            state_tex[ping].use(location=0)
+            set_uniform(particle_draw, "u_point_size", max(2.0, side / 260.0))
+            ctx.enable(moderngl.BLEND)
+            particle_vao.render(moderngl.POINTS, vertices=PARTICLE_COUNT)
+            ctx.disable(moderngl.BLEND)
 
             ctx.enable(moderngl.BLEND)
             if ui_state == 0:

@@ -9,6 +9,8 @@ uniform float u_grain;      // knob 1: grain density/size
 uniform float u_hz_scale;   // knob 2: frequency-to-pattern scale
 uniform float u_blend;      // knob 3: Chladni <-> harmonic overtone blend
 uniform int u_mode;
+uniform float u_particles;  // 1.0 = real GPU grains replace procedural sand
+uniform float u_dim;        // knob 5: plate brightness dimmer
 
 out vec4 f_color;
 
@@ -101,6 +103,7 @@ void main() {
     float granular = noise2(advected);
     granular = pow(granular, mix(8.0, 3.0, u_grain));
     float sand = granular * (0.22 + 1.7 * nodal) * (0.35 + 0.9 * energy);
+    sand *= mix(1.0, 0.08, clamp(u_particles, 0.0, 1.0));
 
     // Fine high-frequency sparkle follows the high band.
     float sparkle = step(0.986 - 0.018 * high, hash12(floor(advected * 2.7) + floor(u_time * 18.0)));
@@ -115,10 +118,13 @@ void main() {
     vec3 line_color = mix(cyan, amber, hue_mix);
     line_color = mix(line_color, violet, 0.45 * u_blend);
 
+    // Real grains carry the detail once particles are active, so the
+    // procedural sand and line/antinode glows recede to faint ghosts.
+    float ghost = mix(1.0, 0.30, clamp(u_particles, 0.0, 1.0));
     vec3 color = deep_blue;
     color += line_color * sand;
-    color += line_color * nodal * (0.15 + 0.8 * bass);
-    color += vec3(0.15, 0.35, 0.75) * antinode * mid * 0.18;
+    color += line_color * nodal * (0.15 + 0.8 * bass) * ghost;
+    color += vec3(0.15, 0.35, 0.75) * antinode * mid * 0.18 * ghost;
     color += vec3(0.9, 0.35, 0.1) * pow(max(0.0, 1.0 - radius), 2.8) * high * 0.22;
 
     if (u_mode == 0) {
@@ -147,6 +153,10 @@ void main() {
     color *= vignette;
     color += 0.018 * fbm(p * 15.0 + u_time * 0.02);
     color = pow(color, vec3(0.86));
+
+    // Dimmer: quadratic curve so the low end fades smoothly to black. The GPU
+    // grains render on top in a later pass and stay lit regardless.
+    color *= u_dim * u_dim;
 
     f_color = vec4(color, 1.0);
 }
