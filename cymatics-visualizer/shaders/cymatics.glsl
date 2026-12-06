@@ -14,6 +14,10 @@ uniform float u_sharp;      // knob 8: ribbon edge crisp <-> film grain
 uniform int u_mode;
 uniform float u_particles;  // 1.0 = real GPU grains replace procedural sand
 uniform float u_dim;        // knob 5: plate brightness dimmer
+uniform vec3 u_col_a;       // color panel: Color A (ribbon cores)
+uniform vec3 u_col_b;       // color panel: Color B (glow edges)
+uniform int u_col_mode;     // 0 = SOLID, 1 = GRADIENT, 2 = AUDIO SHIFT
+uniform int u_col_link;     // 0 = SAME palette, 1 = SPLIT (complementary)
 
 out vec4 f_color;
 
@@ -137,43 +141,92 @@ void main() {
     sand += sparkle * high * nodal * 1.8 * grain_gate;
 
     vec3 deep_blue = vec3(0.012, 0.018, 0.045);
-    vec3 cyan = vec3(0.08, 0.72, 1.00);
-    vec3 amber = vec3(1.00, 0.57, 0.16);
-    vec3 violet = vec3(0.50, 0.22, 0.92);
 
-    float hue_mix = clamp(0.25 + 0.75 * fract((u_peaks.x + u_peaks.y) * 0.0009 + u_time * 0.025), 0.0, 1.0);
-    vec3 line_color = mix(cyan, amber, hue_mix);
-    line_color = mix(line_color, violet, 0.45 * u_harm);
+    // Mode masks computed before the palette so the gradient can key off
+    // whichever shape is on screen. Mode 0 is the unified cymatics field
+    // (the old gray-on-black mode is a SOLID/saturation-0 preset of it);
+    // modes 1 and 2 get their own geometry driven by the same rail knobs:
+    // Freq sets lattice/ring density, the gain knobs warp and pump the
+    // shapes, and Amp/Sharp set line width and feather.
+    float rings = 0.0;
+    float lines = 0.0;
+    if (u_mode == 1) {
+        float rfreq = mix(3.0, 22.0, t_dial) * (0.7 + 0.6 * u_chladni);
+        float travel = u_time * (0.8 + 2.6 * u_harm);
+        float rw = (0.04 + 0.10 * bass) * amp * feather;
+        rings = 1.0 - smoothstep(
+            0.0, rw,
+            abs(sin(radius * PI * rfreq - travel
+                    + field * PI * (0.4 + 1.6 * u_harm)))
+        );
+    } else if (u_mode == 2) {
+        // The plate field still warps the mesh, but a slow wandering
+        // rotation, a position-dependent shear ripple, and a gentle
+        // whole-net drift keep the intersections roaming instead of
+        // jiggling in place like a static net. The motion terms use
+        // incommensurate rates so the wander reads organic, not periodic.
+        float rot = 0.22 * sin(u_time * 0.11) + 0.10 * sin(u_time * 0.041);
+        float cr = cos(rot), sr = sin(rot);
+        vec2 rp = mat2(cr, -sr, sr, cr) * p;
+        rp += vec2(0.18 * sin(u_time * 0.09 + 1.7),
+                   0.18 * cos(u_time * 0.07));
+        float shear_amp = 0.25 + 0.35 * energy;
+        float shear_x = shear_amp * sin(rp.y * 2.3 + u_time * 0.40)
+                      + 0.5 * shear_amp * sin(rp.y * 5.1 - u_time * 0.27);
+        float shear_y = shear_amp * cos(rp.x * 2.1 - u_time * 0.33)
+                      + 0.5 * shear_amp * cos(rp.x * 4.7 + u_time * 0.29);
+        float warp = field * (0.5 + 1.6 * u_harm);
+        float iw = line_width * (0.4 + 0.8 * u_chladni);
+        lines = 1.0 - smoothstep(
+            0.0, iw,
+            abs(sin(PI * (n + 1.0) * rp.x + warp + shear_x)
+                * sin(PI * (m + 1.0) * rp.y - warp + shear_y))
+        );
+    }
+    float shape = (u_mode == 1) ? rings : (u_mode == 2) ? lines : nodal;
+
+    // Left-panel palette: SOLID is a single hue; GRADIENT blends Color A
+    // at bright cores into Color B at the glow edge; AUDIO SHIFT crossfades
+    // the whole figure between A (calm) and B (loud/bright) with the music.
+    float gpos;
+    if (u_col_mode == 0) {
+        gpos = 0.0;
+    } else if (u_col_mode == 1) {
+        gpos = clamp(1.0 - shape * 1.35, 0.0, 1.0);
+    } else {
+        gpos = clamp(0.6 * energy + 0.4 * t_peak, 0.0, 1.0);
+    }
+    // Base palette per the color mode — SOLID pins A, GRADIENT shades the
+    // shape, AUDIO crossfades. MONO off detaches the overlay modes to
+    // flat Color B while the base-field ghost keeps its A -> B shading.
+    vec3 pal = mix(u_col_a, u_col_b, gpos);
+    vec3 pal_overlay = (u_mode != 0 && u_col_link == 1) ? u_col_b : pal;
+    // The base-field ghost shades its own nodal mask, not the overlay's
+    // shape — otherwise the gradient lands inverted on the ghost lines.
+    float gpos_ghost = (u_col_mode == 1)
+        ? clamp(1.0 - nodal * 1.35, 0.0, 1.0)
+        : gpos;
+    vec3 pal_ghost = mix(u_col_a, u_col_b, gpos_ghost);
+    // Secondary accents (backdrop tint, antinode glow, hot center) take B
+    // wherever the color mode lets B appear; SOLID keeps them on A.
+    vec3 accent = (u_col_mode == 0) ? u_col_a : u_col_b;
 
     // Real grains carry the detail once particles are active, so the
     // procedural sand and line/antinode glows recede to faint ghosts.
     float ghost = mix(1.0, 0.30, clamp(u_particles, 0.0, 1.0));
     float nodal_gain = mix(0.5, 1.7, u_amp);
-    vec3 color = deep_blue;
-    color += line_color * sand;
-    color += line_color * nodal * (0.15 + 0.8 * bass) * ghost * nodal_gain;
-    color += vec3(0.15, 0.35, 0.75) * antinode * mid * 0.18 * ghost;
-    color += vec3(0.9, 0.35, 0.1) * pow(max(0.0, 1.0 - radius), 2.8) * high * 0.22;
-
+    vec3 color = deep_blue + accent * 0.05 * float(u_col_mode != 0);
+    color += pal_overlay * sand;
     if (u_mode == 0) {
-        // Sparse monochrome plates.
-        float mono = nodal * (0.4 + 0.8 * energy) + sand * 0.35;
-        color = vec3(0.015) + mono * vec3(0.7, 0.78, 0.82);
-    } else if (u_mode == 2) {
-        // Radial cymatics variant emphasizing bass-driven rings.
-        float rings = 1.0 - smoothstep(0.0, 0.08 + 0.08 * bass, abs(sin(radius * PI * (7.0 + 14.0 * mid) - u_time * 2.2 + field)));
-        color = deep_blue + rings * mix(cyan, amber, mid) * (0.18 + energy) + sand * line_color * 0.65;
-    } else if (u_mode == 3) {
-        // Interference-heavy variant driven harder by overtone structure.
-        float interference = sin(PI * (n + 1.0) * p.x + field) * sin(PI * (m + 1.0) * p.y - field);
-        float lines = 1.0 - smoothstep(0.0, line_width * 0.8, abs(interference));
-        color = deep_blue + lines * violet * (0.25 + 1.1 * high) + sand * amber;
-    } else if (u_mode == 4) {
-        // Oscilloscope-like diagnostic mode, still shader-only.
-        float trace_y = 0.34 * sin(p.x * 9.0 + u_time * (2.0 + 5.0 * mid)) * (0.25 + bass)
-                      + 0.14 * sin(p.x * 31.0 - u_time * 4.0) * high;
-        float trace = 1.0 - smoothstep(0.0, 0.018 + 0.025 * high, abs(p.y - trace_y));
-        color = deep_blue + trace * cyan * (0.25 + energy) + nodal * violet * 0.25 + sand * amber * 0.4;
+        color += pal * nodal * (0.15 + 0.8 * bass) * ghost * nodal_gain;
+        color += mix(u_col_a, accent, 0.55) * antinode * mid * 0.18 * ghost;
+        color += accent * pow(max(0.0, 1.0 - radius), 2.8) * high * 0.22;
+    } else if (u_mode == 1) {
+        color += pal_overlay * rings * (0.15 + 0.85 * energy) * nodal_gain;
+        color += pal_ghost * nodal * presence * ghost * nodal_gain * 0.55;
+    } else {
+        color += pal_overlay * lines * (0.20 + 1.0 * high) * nodal_gain;
+        color += pal_ghost * nodal * presence * ghost * nodal_gain * 0.75;
     }
 
     // Both gain knobs at zero means no field energy reaches the panel: the
@@ -190,7 +243,7 @@ void main() {
     float grain_r = g1 - ign(px + vec2(31.0, 7.0));
     float grain_g = g1 - g2;
     float grain_b = g2 - ign(px + vec2(11.0, 43.0));
-    float gmask = u_sharp * nodal * (1.0 - 0.5 * nodal) + 0.2;
+    float gmask = u_sharp * shape * (1.0 - 0.5 * shape) + 0.2;
     color += vec3(grain_r, grain_g, grain_b) * gmask * (0.04 + 0.05 * u_sharp);
 
     // Vignette keeps the square output clean; all surface texture now comes
