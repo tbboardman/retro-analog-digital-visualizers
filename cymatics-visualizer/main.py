@@ -1,8 +1,9 @@
 """Resizable pygame + ModernGL cymatics visualizer prototype.
 
-The window is a square render region (600x600 minimum) plus a fixed-width
-control rail on the right holding the knobs and mode button. F11 toggles
-fullscreen; H toggles the in-view status overlay.
+The window is a square render region (600x600 minimum) centered in the
+window, flanked by an EQ spectrum strip on its left edge and a fixed-width
+control rail on its right. F11 toggles fullscreen; H cycles status/rail
+visibility (all -> knobs only -> visualizer only).
 """
 
 from __future__ import annotations
@@ -16,14 +17,16 @@ import moderngl
 import numpy as np
 import pygame
 
-from audio_engine import AudioEngine, AudioFeatures
+from audio_engine import AudioEngine, AudioFeatures, SPECTRUM_BINS
 from controls import ControlState
 
 VIEW_SIZE = 600          # square render region; also the minimum
-RAIL_W = 190             # fixed-width control rail on the right
+RAIL_W = 240             # fixed-width control rail on the right (2 columns)
+EQ_W = 384               # EQ meter strip pinned to the square's left edge
+EQ_PAD = 10              # padding inside the EQ strip
 FPS = 60
 SS = 2                   # supersample factor for rail drawing
-STATE_W, STATE_H = 256, 128   # particle state texture -> 32768 grains
+STATE_W, STATE_H = 512, 256   # particle state texture -> 131072 grains
 DEN_SIZE = 256           # grain-density splat texture
 PARTICLE_COUNT = STATE_W * STATE_H
 ROOT = Path(__file__).resolve().parent
@@ -59,8 +62,9 @@ uniform sampler2D u_density;    // screen-space grain density splat
 uniform vec3 u_bands;
 uniform vec3 u_peaks;
 uniform float u_time;
-uniform float u_hz_scale;
-uniform float u_blend;
+uniform float u_drive_hz;   // knob 2: plate drive frequency in Hz (40-4000)
+uniform float u_chladni;    // knob 3: Chladni field gain
+uniform float u_harm;       // knob 6: harmonic field gain
 uniform float u_grain;
 uniform float u_dt;
 
@@ -80,12 +84,12 @@ float chladni(vec2 q, float n, float m) {
          + cos(PI * m * q.x) * cos(PI * n * q.y);
 }
 
-float harmonic_field(vec2 q, vec3 peaks, float scale) {
+float harmonic_field(vec2 q, float hz) {
     float field = 0.0;
     float norm = 0.0;
     for (int harmonic = 1; harmonic <= 5; harmonic++) {
         float h = float(harmonic);
-        float drive = max(peaks.x, 40.0) * h * scale * 0.002;
+        float drive = max(hz, 40.0) * h * 0.002;
         float cross_terms = sin(PI * drive * q.x + u_time * (0.35 + 0.08 * h))
                           * sin(PI * (drive + 0.31 * h) * q.y - u_time * 0.23);
         field += cross_terms / h;
@@ -94,9 +98,10 @@ float harmonic_field(vec2 q, vec3 peaks, float scale) {
     return field / max(norm, 0.0001);
 }
 
-float field_at(vec2 q, float n, float m, vec3 peaks, float scale, float blend) {
-    return mix(chladni(q, n, m), harmonic_field(q, peaks, scale),
-               clamp(blend, 0.0, 1.0));
+float field_at(vec2 q, float n, float m, float hz,
+               float cgain, float hgain) {
+    // Independent gains: both at zero means a flat, dead plate.
+    return chladni(q, n, m) * cgain + harmonic_field(q, hz) * hgain;
 }
 
 void main() {
@@ -111,57 +116,116 @@ void main() {
     float high = clamp(u_bands.z, 0.0, 1.0);
     float energy = clamp(0.48 * bass + 0.34 * mid + 0.24 * high, 0.0, 1.0);
 
-    float scale = mix(0.35, 3.0, u_hz_scale);
-    float peak_a = max(u_peaks.x, 55.0);
-    float peak_b = max(u_peaks.y, u_peaks.x * 1.618 + 17.0);
-    float n = 2.0 + mod(peak_a * scale * 0.018, 7.0);
-    float m = 2.0 + mod(peak_b * scale * 0.014, 8.0);
+    // The drive dial sets the base excitation in Hz (40-4000); the audio's
+    // dominant pitch detunes it a few percent, so the figure morphs with the
+    // music around the dialed frequency like a drifting plate driver. The
+    // detune scales with mode order (wob) so dense high-frequency figures
+    // keep moving instead of looking frozen — must match cymatics.glsl.
+    float hz = u_drive_hz;
+    float t_peak = clamp(log(max(u_peaks.x, 40.0) / 40.0) / log(100.0), 0.0, 1.0);
+    float t_dial = clamp(log(hz / 40.0) / log(100.0), 0.0, 1.0);
+    float wob = 0.6 + 0.9 * t_dial;
+    float t = t_dial + 0.3 * wob * (t_peak - 0.5);
+    hz = 40.0 * pow(100.0, t);
+    float n = 1.0 + t * 6.0;
+    float m = 2.5 + t * 7.0;
 
-    float Z = field_at(p, n, m, u_peaks, scale, u_blend);
+    float Z = field_at(p, n, m, hz, u_chladni, u_harm);
     float absZ = abs(Z);
 
     // Gradient of |Z| for node-seeking and the Newton step below.
     float e = 0.008;
-    float gx = (abs(field_at(p + vec2(e, 0.0), n, m, u_peaks, scale, u_blend))
-              - abs(field_at(p - vec2(e, 0.0), n, m, u_peaks, scale, u_blend))) / (2.0 * e);
-    float gy = (abs(field_at(p + vec2(0.0, e), n, m, u_peaks, scale, u_blend))
-              - abs(field_at(p - vec2(0.0, e), n, m, u_peaks, scale, u_blend))) / (2.0 * e);
+    float gx = (abs(field_at(p + vec2(e, 0.0), n, m, hz, u_chladni, u_harm))
+              - abs(field_at(p - vec2(e, 0.0), n, m, hz, u_chladni, u_harm))) / (2.0 * e);
+    float gy = (abs(field_at(p + vec2(0.0, e), n, m, hz, u_chladni, u_harm))
+              - abs(field_at(p - vec2(0.0, e), n, m, hz, u_chladni, u_harm))) / (2.0 * e);
     vec2 grad_z = vec2(gx, gy);
     float gm = length(grad_z);
 
-    // Snap toward the nearest nodal line: |Z| / |gradZ| estimates the distance
-    // to the closest zero, so grains walk in and stop dead on the lines.
+    // Nodal attraction as acceleration: grains gain velocity toward the
+    // nearest Z = 0 contour and coast there on momentum. No position
+    // teleport — pos += vel * u_dt is the only place positions advance, so
+    // streams of sand visibly glide when the pattern shifts.
     if (gm > 1e-4) {
         float dist = absZ / gm;
-        pos -= (grad_z / gm) * min(dist * 4.0, 0.6) * u_dt;
+        vec2 pull_dir = -grad_z / gm;
+        vel += pull_dir * clamp(dist * 1.4, 0.0, 0.35) * dt60;
     }
+    // Unit tangent along the local nodal line, used below to spread grains
+    // evenly along ridges instead of letting them slide into clumps.
+    vec2 tangent = vec2(-grad_z.y, grad_z.x) / max(gm, 1e-4);
 
-    // Centripetal bias: a real plate loses energy at its clamped rim, so sand
-    // creeps inward along the nodal lines and the figure packs tighter near
-    // the center. The snap above eats the off-line component, leaving an
-    // inward slide along the lines.
-    vec2 to_center = vec2(0.5) - pos;
-    pos += to_center * (0.06 + 0.22 * energy) * u_dt;
+    // Gentle edge repulsion keeps sand inside the square borders without a
+    // hard clamp, so grains cover the full plate including corners.
+    vec2 edge_rep = vec2(
+        (1.0 - smoothstep(0.0, 0.02, pos.x)) - smoothstep(0.98, 1.0, pos.x),
+        (1.0 - smoothstep(0.0, 0.02, pos.y)) - smoothstep(0.98, 1.0, pos.y));
+    vel += edge_rep * 2.0 * dt60;
 
-    // Bounce channel: per-grain kicks fed by |Z| and energy, damped hard, so
-    // sand rattles on the plate and shimmers inside the nodal lines.
+    // Acoustic bounce: a smooth spatial wave drives the kicks instead of
+    // white noise, so neighboring grains move together in cohesive streams
+    // rather than twinkling independently. Still gated by |Z|^1.5.
     vec2 seed = gl_FragCoord.xy;
-    vec2 jitter = vec2(hash12(seed * 0.713 + u_time * 2.1),
-                       hash12(seed * 1.371 - u_time * 1.7)) - 0.5;
-    vel += jitter * absZ * (0.15 + 1.3 * energy) * (0.25 + u_grain) * dt60;
+    vec2 wave_kick = vec2(
+        sin(pos.y * 28.0 + u_time * 3.5 + seed.x * 0.01),
+        cos(pos.x * 28.0 - u_time * 3.1 + seed.y * 0.01));
+    vel += wave_kick * pow(absZ, 1.5) * (0.12 + 0.9 * energy)
+         * (0.25 + u_grain) * dt60;
 
-    // Grain-to-grain bumping: mild repulsion along -grad(density), sampled in
-    // UV space so fractional positions do not bias the gradient down-left.
+    // Transient scatter: a sharp energy spike briefly disperses settled
+    // sand so grains redistribute fresh across the plate on each new hit.
+    vec2 scatter = vec2(hash12(seed * 4.13 + u_time * 3.7),
+                        hash12(seed * 2.27 - u_time * 2.9)) - 0.5;
+    vel += scatter * smoothstep(0.65, 0.85, energy) * 2.0 * dt60;
+
+    // Grain-to-grain bumping: repulsion along -grad(density) with a wide
+    // 9-tap stencil and soft tanh saturation, so dense ridges spread gently
+    // instead of ping-ponging grains frame to frame.
     vec2 duv = 1.0 / vec2(textureSize(u_density, 0));
+    vec2 st = 2.0 * duv;
     vec2 pc = clamp(pos, 0.0, 1.0);
-    float dR = texture(u_density, clamp(pc + vec2(duv.x, 0.0), 0.0, 1.0)).x;
-    float dL = texture(u_density, clamp(pc - vec2(duv.x, 0.0), 0.0, 1.0)).x;
-    float dU = texture(u_density, clamp(pc + vec2(0.0, duv.y), 0.0, 1.0)).x;
-    float dD = texture(u_density, clamp(pc - vec2(0.0, duv.y), 0.0, 1.0)).x;
-    vec2 grad_d = vec2(dR - dL, dU - dD);
-    vel -= grad_d * (0.15 + 0.6 * u_grain) * dt60;
+    float dR = texture(u_density, clamp(pc + vec2(st.x, 0.0), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(st.x, st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(st.x, -st.y), 0.0, 1.0)).x;
+    float dL = texture(u_density, clamp(pc - vec2(st.x, 0.0), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc - vec2(st.x, -st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc - vec2(st.x, st.y), 0.0, 1.0)).x;
+    float dU = texture(u_density, clamp(pc + vec2(-st.x, st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(0.0, st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(st.x, st.y), 0.0, 1.0)).x;
+    float dD = texture(u_density, clamp(pc + vec2(-st.x, -st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(0.0, -st.y), 0.0, 1.0)).x
+             + texture(u_density, clamp(pc + vec2(st.x, -st.y), 0.0, 1.0)).x;
+    vec2 grad_d = tanh(vec2(dR - dL, dU - dD) * 0.6);
+    // Crowded grains push each other sideways ALONG the nodal curves so
+    // ridges fill evenly end to end; normal repulsion stays weak so grains
+    // pack onto the Z = 0 spine instead of forming hollow double-rails.
+    float along = dot(-grad_d, tangent);
+    vel += tangent * along * (0.35 + 0.8 * u_grain) * dt60;
+    vel -= grad_d * 0.05 * dt60;
 
-    vel *= pow(0.55, dt60);
+    // Curve-hugging: near a nodal line, bleed off velocity that points away
+    // from it so fast-morphing bends don't throw grains off the curve.
+    float near = 1.0 - smoothstep(0.0, 0.08, absZ);
+    vec2 normal_dir = grad_z / max(gm, 1e-4);
+    vel -= normal_dir * dot(vel, normal_dir) * near * 0.5 * dt60;
+
+    // Anisotropic groove damping: velocity splits into the component
+    // perpendicular to the nodal line (v_perp, along grad_z) and the
+    // component along it (v_tang). Near a line v_perp is crushed so grains
+    // glide into the groove and stop instead of oscillating across it,
+    // while v_tang stays loose so sand keeps flowing along the curves.
+    float settle = 1.0 - smoothstep(0.0, 0.06, absZ);
+    vec2 n_dir = grad_z / max(gm, 1e-4);
+    float v_perp = dot(vel, n_dir);
+    vec2 v_tang = vel - n_dir * v_perp;
+    v_perp *= pow(mix(0.84, 0.30, settle), dt60);
+    v_tang *= pow(mix(0.84, 0.75, settle), dt60);
+    vel = n_dir * v_perp + v_tang;
+    // A grain parked on a line and barely moving freezes solid.
+    if (absZ < 0.04 && length(vel) < 0.02) {
+        vel *= pow(0.08, dt60);
+    }
     pos += vel * u_dt;
 
     // NaN guard: a corrupted grain respawns at a random plate position.
@@ -202,9 +266,10 @@ in float v_speed;
 out vec4 f_color;
 void main() {
     float d = length(gl_PointCoord - vec2(0.5));
-    float a = smoothstep(0.5, 0.12, d);
-    vec3 col = mix(vec3(1.0, 0.60, 0.24), vec3(1.0, 0.95, 0.85), v_speed);
-    f_color = vec4(col, a * 0.9);
+    float a = exp(-d * d * 8.0);
+    // Warm golden-amber; fast grains brighten slightly into flowing dust.
+    vec3 col = mix(vec3(1.0, 0.72, 0.34), vec3(1.0, 0.85, 0.55), v_speed);
+    f_color = vec4(col, a * 0.22);
 }
 """
 
@@ -214,6 +279,18 @@ out vec4 f_color;
 void main() {
     float d = length(gl_PointCoord - vec2(0.5));
     f_color = vec4(smoothstep(0.5, 0.0, d) * 0.25, 0.0, 0.0, 1.0);
+}
+"""
+
+# Decay pass for the particle trail FBO: drawn with blending
+# (ZERO, ONE_MINUS_SRC_ALPHA) so the previous frame's layer fades by
+# u_decay each frame — exponential phosphor persistence.
+TRAIL_FRAGMENT_SHADER = """
+#version 330 core
+uniform float u_decay;
+out vec4 f_color;
+void main() {
+    f_color = vec4(0.0, 0.0, 0.0, u_decay);
 }
 """
 
@@ -247,9 +324,10 @@ class StatusOverlay:
             source = "NO LOOPBACK"
         status = (
             f"{source}  sub {features.sub:.2f}  mid {features.mid:.2f}  "
-            f"high {features.high:.2f}  {fps:3.0f} fps"
+            f"high {features.high:.2f}  agc x{features.auto_gain:.1f}  "
+            f"{fps:3.0f} fps"
         )
-        status_bg = pygame.Rect(int(12 * k), int(10 * k), int(385 * k), int(24 * k))
+        status_bg = pygame.Rect(int(12 * k), int(10 * k), int(455 * k), int(24 * k))
         pygame.draw.rect(s, (7, 12, 22, 175), status_bg, border_radius=int(7 * k))
         status_text = self.font_small.render(status, True, (170, 205, 214))
         s.blit(status_text, (int(20 * k), int(14 * k)))
@@ -273,7 +351,17 @@ class KnobPanel:
     only the pointer notch and text change per frame.
     """
 
-    LABELS = {1: "Grains", 2: "Hz Scale", 3: "Chladni/Harm", 4: "Smooth", 5: "Dim"}
+    LABELS = {
+        1: "Grains", 2: "Freq", 3: "Chladni", 4: "Smooth",
+        5: "Dim", 6: "Harmonic", 7: "Amp", 8: "Sharp",
+    }
+    # (column, row): the left column holds the original five knobs; the
+    # right column groups the field-shaping trio — Amp, Harmonic, Sharp —
+    # centered on the Chladni/Harmonic pair row.
+    LAYOUT = {
+        1: (0, 0), 2: (0, 1), 3: (0, 2), 4: (0, 3), 5: (0, 4),
+        7: (1, 1), 6: (1, 2), 8: (1, 3),
+    }
     DOUBLE_CLICK_MS = 350
 
     def __init__(self, controls: ControlState) -> None:
@@ -317,9 +405,12 @@ class KnobPanel:
         top = 96 * SS
         bottom = sh - 12 * SS
         self.block = (bottom - top) / 5.0
-        self.knob_r = int(min(sw * 0.30, self.block * 0.28))
-        self.knob_cx = sw // 2
-        self.knob_cys = [int(top + self.block * (i + 0.5)) for i in range(5)]
+        self.knob_r = int(min(sw * 0.16, self.block * 0.28))
+        col_x = (int(sw * 0.27), int(sw * 0.73))
+        self.knob_pos = {
+            index: (col_x[col], int(top + self.block * (row + 0.5)))
+            for index, (col, row) in self.LAYOUT.items()
+        }
         self.tick_outer = self.knob_r + int(14 * SS)
         self._rail_bg = self._build_rail_bg(sw, sh)
         self._knob_base = self._build_knob_base()
@@ -398,8 +489,8 @@ class KnobPanel:
 
     def knob_at(self, pos: tuple[int, int]) -> int:
         x, y = pos[0] * SS, pos[1] * SS
-        for index, cy in enumerate(self.knob_cys, start=1):
-            if math.hypot(x - self.knob_cx, y - cy) <= self.tick_outer + 6 * SS:
+        for index, (cx, cy) in self.knob_pos.items():
+            if math.hypot(x - cx, y - cy) <= self.tick_outer + 6 * SS:
                 return index
         return 0
 
@@ -445,7 +536,8 @@ class KnobPanel:
         self.dragging_knob = None
 
     def _draw_knob(self, index: int) -> None:
-        cx, cy, r = self.knob_cx, self.knob_cys[index - 1], self.knob_r
+        cx, cy = self.knob_pos[index]
+        r = self.knob_r
         pad = int(18 * SS)
         self.surface.blit(self._knob_base, (cx - r - pad, cy - r - pad))
 
@@ -470,8 +562,13 @@ class KnobPanel:
             int(2.5 * SS),
         )
 
-        # Readout sits inside the cap dish; the label goes underneath the ticks.
-        value_text = self.font_value.render(f"{value:.2f}", True, (168, 180, 192))
+        # Readout sits inside the cap dish; the label goes underneath the
+        # ticks. The frequency dial reads out in Hz like a plate driver.
+        if index == 2:
+            readout = f"{40.0 * (100.0 ** value):.0f} Hz"
+        else:
+            readout = f"{value:.2f}"
+        value_text = self.font_value.render(readout, True, (168, 180, 192))
         self.surface.blit(
             value_text, value_text.get_rect(center=(cx, cy + r * 0.30))
         )
@@ -529,10 +626,123 @@ class KnobPanel:
         )
         s.blit(digit, digit.get_rect(center=self.digit_face.center))
 
-        for index in (1, 2, 3, 4, 5):
+        for index in (1, 2, 3, 4, 5, 6, 7, 8):
             self._draw_knob(index)
 
         return pygame.image.tostring(self.surface, "RGBA", True)
+
+
+class EQPanel:
+    """LED-style spectrum meter strip pinned to the square's left edge.
+
+    One vertical column per log-spaced band, low frequencies on the left. The
+    fill runs a green -> red gradient bottom-to-top like a hardware meter,
+    with a peak-hold marker that snaps up and drifts down. Rendered at SS x
+    resolution into a texture like the knob rail.
+    """
+
+    HOLD_S = 0.9       # seconds a peak marker stays pinned
+    FALL_S = 0.35      # per-second decay once the hold expires
+
+    def __init__(self) -> None:
+        self.w = 0
+        self.h = 0
+        self.surface: pygame.Surface | None = None
+        self._panel: pygame.Surface | None = None
+        self._lit: pygame.Surface | None = None
+        self._dim: pygame.Surface | None = None
+        self.pad = 0
+        self.col_w = 0
+        self.bar_w = 0
+        self.inner_h = 0
+        self.peaks = np.zeros(SPECTRUM_BINS, dtype=np.float32)
+        self.holds = np.zeros(SPECTRUM_BINS, dtype=np.float32)
+
+    def ensure_size(self, w: int, h: int) -> None:
+        if (w, h) == (self.w, self.h):
+            return
+        self.w, self.h = w, h
+        sw, sh = w * SS, h * SS
+        self.surface = pygame.Surface((sw, sh), pygame.SRCALPHA)
+
+        self.pad = 4 * SS
+        self.inner_h = sh - 2 * self.pad
+        self.col_w = (sw - 2 * self.pad) // SPECTRUM_BINS
+        gap = max(SS, self.col_w // 4)
+        self.bar_w = self.col_w - gap
+
+        # Translucent dark backing so the strip reads as console chrome.
+        self._panel = pygame.Surface((sw, sh), pygame.SRCALPHA)
+        pygame.draw.rect(
+            self._panel, (6, 10, 18, 170), self._panel.get_rect(),
+            border_radius=6 * SS,
+        )
+        pygame.draw.rect(
+            self._panel, (70, 84, 104, 110), self._panel.get_rect(),
+            max(1, SS), border_radius=6 * SS,
+        )
+
+        # Cached columns: lit green->red gradient (bottom to top) and a dim
+        # "off" ghost of the same cells, segmented like discrete LEDs.
+        self._lit = pygame.Surface((self.bar_w, self.inner_h), pygame.SRCALPHA)
+        self._dim = pygame.Surface((self.bar_w, self.inner_h), pygame.SRCALPHA)
+        green = (64, 225, 95)
+        amber = (245, 215, 70)
+        red = (235, 64, 55)
+        seg_h = 7 * SS
+        for y in range(self.inner_h):
+            t = 1.0 - y / max(1, self.inner_h - 1)   # 0 at bottom -> 1 at top
+            if t < 0.55:
+                f = t / 0.55
+                rgb = tuple(int(green[c] + (amber[c] - green[c]) * f) for c in range(3))
+            else:
+                f = (t - 0.55) / 0.45
+                rgb = tuple(int(amber[c] + (red[c] - amber[c]) * f) for c in range(3))
+            dim = tuple(int(c * 0.16) for c in rgb)
+            if y % seg_h == 0:
+                continue  # LED segment gap stays empty in both strips
+            pygame.draw.line(self._lit, rgb, (0, y), (self.bar_w, y))
+            pygame.draw.line(self._dim, dim, (0, y), (self.bar_w, y))
+
+    def render(self, spectrum: tuple[float, ...], dt: float) -> bytes:
+        s = self.surface
+        s.fill((0, 0, 0, 0))
+        s.blit(self._panel, (0, 0))
+
+        lvl = np.asarray(spectrum[:SPECTRUM_BINS], dtype=np.float32)
+        if len(lvl) < SPECTRUM_BINS:
+            lvl = np.pad(lvl, (0, SPECTRUM_BINS - len(lvl)))
+        lvl = np.clip(lvl, 0.0, 1.0)
+
+        # Peak hold: markers jump up instantly, hold briefly, then drift down.
+        rising = lvl >= self.peaks
+        self.peaks[rising] = lvl[rising]
+        self.holds[rising] = self.HOLD_S
+        self.holds[~rising] -= dt
+        falling = (~rising) & (self.holds <= 0.0)
+        self.peaks[falling] = np.maximum(
+            lvl[falling], self.peaks[falling] - self.FALL_S * dt
+        )
+
+        for i, v in enumerate(lvl):
+            # Bin 0 (lowest frequency) is the leftmost column.
+            x = self.pad + i * self.col_w
+            s.blit(self._dim, (x, self.pad))
+            fh = int(self.inner_h * v)
+            if fh > 0:
+                src_y = self.inner_h - fh
+                s.blit(
+                    self._lit, (x, self.pad + src_y),
+                    (0, src_y, self.bar_w, fh),
+                )
+            py = int(self.inner_h * self.peaks[i])
+            if py > 0:
+                pygame.draw.rect(
+                    s, (240, 246, 250),
+                    (x, self.pad + self.inner_h - py - SS, self.bar_w, 2 * SS),
+                )
+
+        return pygame.image.tostring(s, "RGBA", True)
 
 
 def make_fullscreen_triangle(ctx: moderngl.Context, program: moderngl.Program):
@@ -565,7 +775,7 @@ def main() -> int:
     )
     pygame.display.gl_set_attribute(pygame.GL_DOUBLEBUFFER, 1)
     flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
-    pygame.display.set_mode((VIEW_SIZE + RAIL_W, VIEW_SIZE), flags)
+    pygame.display.set_mode((VIEW_SIZE + EQ_W + RAIL_W, VIEW_SIZE), flags)
 
     ctx = moderngl.create_context()
     fragment_source = (ROOT / "shaders" / "cymatics.glsl").read_text(encoding="utf-8")
@@ -589,6 +799,11 @@ def main() -> int:
         vertex_shader=PARTICLE_VERTEX_SHADER,
         fragment_shader=DENSITY_FRAGMENT_SHADER,
     )
+    trail_program = ctx.program(
+        vertex_shader=VERTEX_SHADER, fragment_shader=TRAIL_FRAGMENT_SHADER
+    )
+    trail_vao = make_fullscreen_triangle(ctx, trail_program)
+    set_uniform(trail_program, "u_decay", 0.18)
     sim_vao = make_fullscreen_triangle(ctx, sim_program)
     particle_vao = ctx.vertex_array(particle_draw, [])
     density_vao = ctx.vertex_array(density_draw, [])
@@ -618,14 +833,22 @@ def main() -> int:
     overlay_tex = ctx.texture((VIEW_SIZE, VIEW_SIZE), 4)
     overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
     overlay_tex_size = VIEW_SIZE
+    trail_tex = ctx.texture((VIEW_SIZE, VIEW_SIZE), 4)
+    trail_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    trail_fbo = ctx.framebuffer(color_attachments=[trail_tex])
+    trail_tex_size = VIEW_SIZE
     rail_tex = ctx.texture((RAIL_W * SS, VIEW_SIZE * SS), 4)
     rail_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
     rail_tex_size = (RAIL_W * SS, VIEW_SIZE * SS)
+    eq_tex = ctx.texture((EQ_W * SS, VIEW_SIZE * SS), 4)
+    eq_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    eq_tex_size = (EQ_W * SS, VIEW_SIZE * SS)
     set_uniform(overlay_program, "u_tex", 0)
 
     controls = ControlState(active_mode=1)
     hud = StatusOverlay()
     knobs = KnobPanel(controls)
+    eq_panel = EQPanel()
     audio = AudioEngine()
     audio.start()
     ping = 0
@@ -635,26 +858,33 @@ def main() -> int:
     fullscreen = False
     # H cycles: 0 = status + rail, 1 = rail only, 2 = visualizer only
     ui_state = 0
-    win_w, win_h = VIEW_SIZE + RAIL_W, VIEW_SIZE
+    win_w, win_h = VIEW_SIZE + EQ_W + RAIL_W, VIEW_SIZE
 
     def in_rail(pos: tuple[int, int], rail_x: int, rail_y: int, rail_h: int) -> bool:
         return rail_x <= pos[0] < rail_x + RAIL_W and rail_y <= pos[1] < rail_y + rail_h
 
     try:
         while running:
-            # Layout: the square view plus its rail form one centered unit.
+            # Layout: the square view is always centered in the window; the
+            # EQ strip pins to its left edge and the rail to its right edge.
+            # The square only shifts off-center when the window is too narrow.
             rail_on = ui_state < 2
             rail_w = RAIL_W if rail_on else 0
-            side = min(win_w - rail_w, win_h)
-            ox = (win_w - (side + rail_w)) // 2
+            eq_w = EQ_W if rail_on else 0
+            side = min(win_w - rail_w - eq_w, win_h)
+            ox = min(
+                max(eq_w, (win_w - side) // 2),
+                max(eq_w, win_w - side - rail_w),
+            )
             oy = (win_h - side) // 2
             rail_x = ox + side
+            eq_x = ox - EQ_W
 
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
                 elif event.type == pygame.VIDEORESIZE and not fullscreen:
-                    win_w = max(VIEW_SIZE + RAIL_W, event.w)
+                    win_w = max(VIEW_SIZE + EQ_W + RAIL_W, event.w)
                     win_h = max(VIEW_SIZE, event.h)
                     if (win_w, win_h) != (event.w, event.h):
                         pygame.display.set_mode((win_w, win_h), flags)
@@ -670,7 +900,7 @@ def main() -> int:
                             )
                             win_w, win_h = pygame.display.get_surface().get_size()
                         else:
-                            win_w, win_h = VIEW_SIZE + RAIL_W, VIEW_SIZE
+                            win_w, win_h = VIEW_SIZE + EQ_W + RAIL_W, VIEW_SIZE
                             pygame.display.set_mode((win_w, win_h), flags)
                     elif event.key == pygame.K_h:
                         ui_state = (ui_state + 1) % 3
@@ -697,6 +927,12 @@ def main() -> int:
             features = audio.update()
             elapsed = pygame.time.get_ticks() / 1000.0
             dt = min(clock.get_time() / 1000.0, 0.05)
+            # The Grains knob is a live particle count: 0 kills all grains,
+            # 1.0 keeps the full 32768-grain population.
+            grain_count = int(PARTICLE_COUNT * controls.knob_1)
+            # Knob 2 is a log-scale frequency dial: 40 Hz -> 4 kHz, like the
+            # oscillator on a real Chladni driver.
+            drive_hz = 40.0 * (100.0 ** controls.knob_2)
 
             # Particle physics 1/2: splat grains into the density texture.
             density_fbo.use()
@@ -706,7 +942,8 @@ def main() -> int:
             set_uniform(density_draw, "u_point_size", 6.0)
             ctx.enable(moderngl.BLEND)
             ctx.blend_func = (moderngl.ONE, moderngl.ONE)
-            density_vao.render(moderngl.POINTS, vertices=PARTICLE_COUNT)
+            if grain_count:
+                density_vao.render(moderngl.POINTS, vertices=grain_count)
             ctx.disable(moderngl.BLEND)
             ctx.blend_func = moderngl.DEFAULT_BLENDING
 
@@ -719,8 +956,9 @@ def main() -> int:
             set_uniform(sim_program, "u_time", elapsed)
             set_uniform(sim_program, "u_bands", (features.sub, features.mid, features.high))
             set_uniform(sim_program, "u_peaks", tuple(float(p) for p in features.peaks_hz))
-            set_uniform(sim_program, "u_hz_scale", controls.knob_2)
-            set_uniform(sim_program, "u_blend", controls.knob_3)
+            set_uniform(sim_program, "u_drive_hz", drive_hz)
+            set_uniform(sim_program, "u_chladni", controls.knob_3)
+            set_uniform(sim_program, "u_harm", controls.knob_6)
             set_uniform(sim_program, "u_grain", controls.knob_1)
             sim_vao.render(moderngl.TRIANGLES)
             ping ^= 1
@@ -735,18 +973,48 @@ def main() -> int:
             set_uniform(cymatics_program, "u_bands", (features.sub, features.mid, features.high))
             set_uniform(cymatics_program, "u_peaks", tuple(float(p) for p in features.peaks_hz))
             set_uniform(cymatics_program, "u_grain", controls.knob_1)
-            set_uniform(cymatics_program, "u_hz_scale", controls.knob_2)
-            set_uniform(cymatics_program, "u_blend", controls.knob_3)
+            set_uniform(cymatics_program, "u_drive_hz", drive_hz)
+            set_uniform(cymatics_program, "u_chladni", controls.knob_3)
+            set_uniform(cymatics_program, "u_harm", controls.knob_6)
+            set_uniform(cymatics_program, "u_amp", controls.knob_7)
+            set_uniform(cymatics_program, "u_sharp", controls.knob_8)
             set_uniform(cymatics_program, "u_dim", controls.knob_5)
             set_uniform(cymatics_program, "u_mode", controls.active_mode)
-            set_uniform(cymatics_program, "u_particles", 1.0)
+            set_uniform(
+                cymatics_program, "u_particles",
+                min(1.0, controls.knob_1 * 4.0),
+            )
             cymatics_vao.render(moderngl.TRIANGLES)
 
-            # Real grains over the field, under the status overlay.
-            state_tex[ping].use(location=0)
-            set_uniform(particle_draw, "u_point_size", max(2.0, side / 260.0))
+            # Phosphor trail: the particle layer lives in a persistent FBO
+            # that fades ~18% per frame, so migrating grains leave silky
+            # continuous trails instead of twinkling dots.
+            if trail_tex_size != side:
+                trail_tex = ctx.texture((side, side), 4)
+                trail_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                trail_fbo = ctx.framebuffer(color_attachments=[trail_tex])
+                trail_tex_size = side
+            trail_fbo.use()
+            ctx.viewport = (0, 0, side, side)
             ctx.enable(moderngl.BLEND)
-            particle_vao.render(moderngl.POINTS, vertices=PARTICLE_COUNT)
+            ctx.blend_func = (moderngl.ZERO, moderngl.ONE_MINUS_SRC_ALPHA)
+            trail_vao.render(moderngl.TRIANGLES)
+            if grain_count:
+                ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE)
+                state_tex[ping].use(location=0)
+                set_uniform(
+                    particle_draw, "u_point_size", max(2.6, side / 210.0)
+                )
+                particle_vao.render(moderngl.POINTS, vertices=grain_count)
+            ctx.disable(moderngl.BLEND)
+            ctx.blend_func = moderngl.DEFAULT_BLENDING
+
+            # Composite the trail layer over the field, under the overlays.
+            ctx.screen.use()
+            ctx.viewport = (ox, oy, side, side)
+            trail_tex.use(location=0)
+            ctx.enable(moderngl.BLEND)
+            overlay_vao.render(moderngl.TRIANGLES)
             ctx.disable(moderngl.BLEND)
 
             ctx.enable(moderngl.BLEND)
@@ -771,6 +1039,22 @@ def main() -> int:
                 rail_tex.write(knobs.render())
                 rail_tex.use(location=0)
                 overlay_vao.render(moderngl.TRIANGLES)
+
+            # EQ meter: a short vertical bar strip pinned to the square's left
+            # edge (about 1/5 of its height), hidden by the last H toggle.
+            if ui_state < 2:
+                eq_h = max(80, side // 5)
+                if eq_x >= 0:
+                    ctx.viewport = (eq_x, oy + EQ_PAD, EQ_W, eq_h)
+                    wanted_eq = (EQ_W * SS, eq_h * SS)
+                    if wanted_eq != eq_tex_size:
+                        eq_tex = ctx.texture(wanted_eq, 4)
+                        eq_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                        eq_tex_size = wanted_eq
+                    eq_panel.ensure_size(EQ_W, eq_h)
+                    eq_tex.write(eq_panel.render(features.spectrum, dt))
+                    eq_tex.use(location=0)
+                    overlay_vao.render(moderngl.TRIANGLES)
             ctx.disable(moderngl.BLEND)
 
             pygame.display.flip()

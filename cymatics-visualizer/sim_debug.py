@@ -19,7 +19,7 @@ SIM = re.search(r'SIM_FRAGMENT_SHADER = """(.*?)"""', src, re.S).group(1)
 PVERT = re.search(r'PARTICLE_VERTEX_SHADER = """(.*?)"""', src, re.S).group(1)
 DFRAG = re.search(r'DENSITY_FRAGMENT_SHADER = """(.*?)"""', src, re.S).group(1)
 
-STATE_W, STATE_H = 256, 128
+STATE_W, STATE_H = 512, 256
 N = STATE_W * STATE_H
 STEPS = 600
 
@@ -52,8 +52,9 @@ prog["u_state"] = 0
 prog["u_density"] = 1
 prog["u_bands"] = (0.5, 0.4, 0.3)
 prog["u_peaks"] = (220.0, 440.0, 880.0)
-prog["u_hz_scale"] = 0.5
-prog["u_blend"] = 0.5
+prog["u_drive_hz"] = 400.0
+prog["u_chladni"] = 0.8
+prog["u_harm"] = 0.4
 prog["u_grain"] = 0.55
 prog["u_dt"] = 1.0 / 60.0
 
