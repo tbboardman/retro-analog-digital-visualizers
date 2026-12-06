@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -22,6 +23,9 @@ except Exception:  # pragma: no cover - depends on host audio stack
     sc = None
 
 
+SPECTRUM_BINS = 24
+
+
 @dataclass
 class AudioFeatures:
     """Feature bundle consumed by the renderer."""
@@ -30,6 +34,8 @@ class AudioFeatures:
     mid: float = 0.0
     high: float = 0.0
     peaks_hz: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    spectrum: tuple[float, ...] = ()
+    auto_gain: float = 1.0
     synthetic: bool = False
     capture_available: bool = False
     capture_error: str = ""
@@ -42,7 +48,7 @@ class AudioEngine:
         self,
         sample_rate: int = 48_000,
         fft_size: int = 4096,
-        block_size: int = 512,
+        block_size: int = 2048,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.fft_size = int(fft_size)
@@ -63,9 +69,19 @@ class AudioEngine:
         self._synth_start = time.monotonic()
         self._band_state = np.zeros(3, dtype=np.float32)
         self._peak_state = np.zeros(3, dtype=np.float32)
+        self._spectrum_state = np.zeros(SPECTRUM_BINS, dtype=np.float32)
+        self._level_state = 0.3
+        self.auto_gain = 1.0
         self.smoothing = 0.3
         self._window = np.hanning(self.fft_size).astype(np.float32)
         self._freqs = np.fft.rfftfreq(self.fft_size, 1.0 / self.sample_rate)
+        edges = np.geomspace(30.0, 14000.0, SPECTRUM_BINS + 1)
+        self._spec_masks = [
+            (self._freqs >= lo) & (self._freqs < hi)
+            for lo, hi in zip(edges[:-1], edges[1:])
+        ]
+        # Gentle high-frequency tilt so quiet treble bins still register.
+        self._spec_tilt = np.linspace(1.0, 1.7, SPECTRUM_BINS).astype(np.float32)
 
     @property
     def capture_available(self) -> bool:
@@ -125,6 +141,10 @@ class AudioEngine:
             return loopback.recorder(samplerate=self.sample_rate)
 
     def _capture_loop(self) -> None:
+        # Occasional WASAPI discontinuities are unavoidable under load and are
+        # handled gracefully (the ring buffer just gets a tiny gap); silence
+        # the per-block warning so it doesn't spam the console.
+        warnings.filterwarnings("ignore", message="data discontinuity in recording")
         try:
             recorder_cm = self._open_loopback_recorder()
             with recorder_cm as recorder:
@@ -226,6 +246,22 @@ class AudioEngine:
         self._band_state += alpha * (normalized - self._band_state)
         return np.clip(self._band_state, 0.0, 1.0)
 
+    def _spectrum(self, magnitude: np.ndarray) -> np.ndarray:
+        """Log-spaced spectrum levels for the EQ meter, smoothed like the bands."""
+        raw = np.asarray(
+            [
+                float(magnitude[m].mean()) if m.any() else 0.0
+                for m in self._spec_masks
+            ],
+            dtype=np.float32,
+        )
+        normalized = 1.0 - np.exp(-raw * 14.0 * self._spec_tilt)
+        s = float(np.clip(self.smoothing, 0.0, 1.0))
+        attack = normalized > self._spectrum_state
+        alpha = np.where(attack, 0.5 - 0.44 * s, 0.14 - 0.125 * s).astype(np.float32)
+        self._spectrum_state += alpha * (normalized - self._spectrum_state)
+        return np.clip(self._spectrum_state, 0.0, 1.0)
+
     def _dominant_peaks(self, magnitude: np.ndarray) -> tuple[float, float, float]:
         valid = (self._freqs >= 20.0) & (self._freqs <= 12000.0)
         valid_indices = np.flatnonzero(valid)
@@ -272,7 +308,7 @@ class AudioEngine:
 
         if self._silence_started_at is None:
             self._silence_started_at = now
-        elif now - self._silence_started_at > 2.5:
+        elif now - self._silence_started_at > 30.0:
             self._test_tone = True
             self._auto_test_tone = True
             self._silence_started_at = None
@@ -287,6 +323,18 @@ class AudioEngine:
             samples = captured
 
         centered = samples - float(np.mean(samples))
+
+        # Auto-gain control: loopback sits ~10-20 dB below the synthetic test
+        # tone, which starves every downstream feature. Track the RMS level
+        # slowly (fast attack, very slow release so transients stay dynamic)
+        # and normalize toward a target level before the FFT.
+        level = float(np.sqrt(np.mean(np.square(centered)) + 1e-12))
+        alpha = 0.05 if level > self._level_state else 0.004
+        self._level_state += alpha * (level - self._level_state)
+        self.auto_gain = float(
+            np.clip(0.32 / max(self._level_state, 1e-4), 0.5, 25.0)
+        )
+        centered = centered * self.auto_gain
         complex_spec = np.fft.rfft(centered * self._window)
         magnitude = np.abs(complex_spec) / max(1.0, float(np.sum(self._window)) * 0.5)
 
@@ -305,6 +353,8 @@ class AudioEngine:
             mid=float(bands[1]),
             high=float(bands[2]),
             peaks_hz=tuple(float(p) for p in self._peak_state),
+            spectrum=tuple(float(v) for v in self._spectrum(magnitude)),
+            auto_gain=self.auto_gain,
             synthetic=self._test_tone,
             capture_available=self._capture_available,
             capture_error=self._capture_error,
