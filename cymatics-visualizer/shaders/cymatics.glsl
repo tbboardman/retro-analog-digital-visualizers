@@ -124,7 +124,6 @@ void main() {
     float line_width = mix(0.035, 0.16, energy) * mix(0.75, 1.4, u_grain)
                      * amp * feather;
     float nodal = 1.0 - smoothstep(0.0, line_width, abs(field));
-    float antinode = smoothstep(0.18, 0.85, abs(field));
 
     // Procedural sand: dense small grains preferentially settle around nodes.
     // Gated by the Grains knob so knob_1 = 0 leaves a perfectly clean ribbon.
@@ -192,7 +191,8 @@ void main() {
     if (u_col_mode == 0) {
         gpos = 0.0;
     } else if (u_col_mode == 1) {
-        gpos = clamp(1.0 - shape * 1.35, 0.0, 1.0);
+        // A owns the ribbon core; B bleeds across the outer halo.
+        gpos = 1.0 - smoothstep(0.05, 0.65, shape);
     } else {
         gpos = clamp(0.6 * energy + 0.4 * t_peak, 0.0, 1.0);
     }
@@ -204,23 +204,21 @@ void main() {
     // The base-field ghost shades its own nodal mask, not the overlay's
     // shape — otherwise the gradient lands inverted on the ghost lines.
     float gpos_ghost = (u_col_mode == 1)
-        ? clamp(1.0 - nodal * 1.35, 0.0, 1.0)
+        ? 1.0 - smoothstep(0.05, 0.85, nodal)
         : gpos;
     vec3 pal_ghost = mix(u_col_a, u_col_b, gpos_ghost);
-    // Secondary accents (backdrop tint, antinode glow, hot center) take B
-    // wherever the color mode lets B appear; SOLID keeps them on A.
-    vec3 accent = (u_col_mode == 0) ? u_col_a : u_col_b;
+    // The nodal lines carry all the color; regions without lines stay on
+    // the bare dark plate for maximum contrast. Amp/Sharp control how far
+    // the glow bleeds off the ribbons.
 
     // Real grains carry the detail once particles are active, so the
     // procedural sand and line/antinode glows recede to faint ghosts.
     float ghost = mix(1.0, 0.30, clamp(u_particles, 0.0, 1.0));
     float nodal_gain = mix(0.5, 1.7, u_amp);
-    vec3 color = deep_blue + accent * 0.05 * float(u_col_mode != 0);
+    vec3 color = deep_blue;
     color += pal_overlay * sand;
     if (u_mode == 0) {
         color += pal * nodal * (0.15 + 0.8 * bass) * ghost * nodal_gain;
-        color += mix(u_col_a, accent, 0.55) * antinode * mid * 0.18 * ghost;
-        color += accent * pow(max(0.0, 1.0 - radius), 2.8) * high * 0.22;
     } else if (u_mode == 1) {
         color += pal_overlay * rings * (0.15 + 0.85 * energy) * nodal_gain;
         color += pal_ghost * nodal * presence * ghost * nodal_gain * 0.55;
