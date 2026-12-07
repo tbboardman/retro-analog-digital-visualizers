@@ -251,27 +251,34 @@ void main() {
 PARTICLE_VERTEX_SHADER = """
 #version 330 core
 uniform sampler2D u_state;
+uniform sampler2D u_plate;  // rendered plate color, for translucent tint
 uniform ivec2 u_state_size;
 uniform float u_point_size;
 out float v_speed;
+out vec3 v_col;
 void main() {
     int id = gl_VertexID;
     vec4 s = texelFetch(u_state, ivec2(id % u_state_size.x, id / u_state_size.x), 0);
     gl_Position = vec4(s.xy * 2.0 - 1.0, 0.0, 1.0);
     gl_PointSize = u_point_size;
     v_speed = clamp(length(s.zw) * 30.0, 0.0, 1.0);
+    // Translucent grains: take on the plate color beneath their position.
+    v_col = texture(u_plate, s.xy).rgb;
 }
 """
 
 PARTICLE_FRAGMENT_SHADER = """
 #version 330 core
+uniform vec3 u_col;   // faint palette ambient for grains off the lines
 in float v_speed;
+in vec3 v_col;
 out vec4 f_color;
 void main() {
     float d = length(gl_PointCoord - vec2(0.5));
     float a = exp(-d * d * 8.0);
-    // Warm golden-amber; fast grains brighten slightly into flowing dust.
-    vec3 col = mix(vec3(1.0, 0.72, 0.34), vec3(1.0, 0.85, 0.55), v_speed);
+    // Translucent: mostly the plate color sampled under the grain, plus a
+    // whisper of palette ambient so dust off the lines still reads.
+    vec3 col = v_col * (0.9 + 0.6 * v_speed) + u_col * 0.07;
     f_color = vec4(col, a * 0.22);
 }
 """
@@ -1095,6 +1102,7 @@ def main() -> int:
     set_uniform(particle_draw, "u_state_size", (STATE_W, STATE_H))
     set_uniform(density_draw, "u_state", 0)
     set_uniform(density_draw, "u_state_size", (STATE_W, STATE_H))
+    set_uniform(particle_draw, "u_plate", 1)
 
     overlay_tex = ctx.texture((VIEW_SIZE, VIEW_SIZE), 4)
     overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
@@ -1103,6 +1111,12 @@ def main() -> int:
     trail_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
     trail_fbo = ctx.framebuffer(color_attachments=[trail_tex])
     trail_tex_size = VIEW_SIZE
+    # The plate renders into its own texture so grains can sample the
+    # actual color beneath them — true translucency for every mode.
+    plate_tex = ctx.texture((VIEW_SIZE, VIEW_SIZE), 4)
+    plate_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    plate_fbo = ctx.framebuffer(color_attachments=[plate_tex])
+    plate_tex_size = VIEW_SIZE
     rail_tex = ctx.texture((RAIL_W * SS, VIEW_SIZE * SS), 4)
     rail_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
     rail_tex_size = (RAIL_W * SS, VIEW_SIZE * SS)
@@ -1250,12 +1264,18 @@ def main() -> int:
             sim_vao.render(moderngl.TRIANGLES)
             ping ^= 1
 
-            ctx.screen.use()
-            ctx.clear(0.005, 0.008, 0.018, 1.0)
-
-            ctx.viewport = (ox, oy, side, side)
+            # The plate renders into its own FBO in local coordinates, then
+            # blits to the screen — grains sample this texture for their
+            # translucent tint in the trail pass below.
+            if plate_tex_size != side:
+                plate_tex = ctx.texture((side, side), 4)
+                plate_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                plate_fbo = ctx.framebuffer(color_attachments=[plate_tex])
+                plate_tex_size = side
+            plate_fbo.use()
+            ctx.viewport = (0, 0, side, side)
             set_uniform(cymatics_program, "u_resolution", (float(side), float(side)))
-            set_uniform(cymatics_program, "u_origin", (float(ox), float(oy)))
+            set_uniform(cymatics_program, "u_origin", (0.0, 0.0))
             set_uniform(cymatics_program, "u_time", elapsed)
             set_uniform(cymatics_program, "u_bands", (features.sub, features.mid, features.high))
             set_uniform(cymatics_program, "u_peaks", tuple(float(p) for p in features.peaks_hz))
@@ -1268,14 +1288,12 @@ def main() -> int:
             set_uniform(cymatics_program, "u_dim", controls.knob_5)
             set_uniform(cymatics_program, "u_mode", controls.active_mode)
             # Left-panel palette: knob 9/11 = hue, 10/12 = saturation.
-            set_uniform(
-                cymatics_program, "u_col_a",
-                colorsys.hsv_to_rgb(controls.knob_9, controls.knob_10, 0.92),
-            )
-            set_uniform(
-                cymatics_program, "u_col_b",
-                colorsys.hsv_to_rgb(controls.knob_11, controls.knob_12, 0.92),
-            )
+            col_a = colorsys.hsv_to_rgb(controls.knob_9, controls.knob_10, 0.92)
+            col_b = colorsys.hsv_to_rgb(controls.knob_11, controls.knob_12, 0.92)
+            set_uniform(cymatics_program, "u_col_a", col_a)
+            set_uniform(cymatics_program, "u_col_b", col_b)
+            # Grains tint with Color A so they read as translucent plate dust.
+            set_uniform(particle_draw, "u_col", col_a)
             set_uniform(cymatics_program, "u_col_mode", controls.color_mode)
             set_uniform(cymatics_program, "u_col_link", controls.color_link)
             set_uniform(
@@ -1283,6 +1301,12 @@ def main() -> int:
                 min(1.0, controls.knob_1 * 4.0),
             )
             cymatics_vao.render(moderngl.TRIANGLES)
+
+            ctx.screen.use()
+            ctx.clear(0.005, 0.008, 0.018, 1.0)
+            ctx.viewport = (ox, oy, side, side)
+            plate_tex.use(location=0)
+            overlay_vao.render(moderngl.TRIANGLES)
 
             # Phosphor trail: the particle layer lives in a persistent FBO
             # that fades ~18% per frame, so migrating grains leave silky
@@ -1300,6 +1324,7 @@ def main() -> int:
             if grain_count:
                 ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE)
                 state_tex[ping].use(location=0)
+                plate_tex.use(location=1)
                 set_uniform(
                     particle_draw, "u_point_size", max(2.6, side / 210.0)
                 )
